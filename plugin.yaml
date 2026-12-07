@@ -1,0 +1,11 @@
+name: "alpha-cliamp"
+title: "Alpha cliamp"
+icon: "music"
+enabled: "ON"
+unit: "mid"
+only_main: 1
+start: "init.sh"
+draw: "ac_draw"
+deps: "cliamp:cliamp-bin"
+ui: "ac_init"
+on_disable: "ac_stop"
