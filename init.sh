@@ -8,9 +8,10 @@ _AC_VIS_FILE="${XDG_RUNTIME_DIR:-/tmp}/alpha-cliamp-vis-${USER:-u}.json"
 _AC_VIS_PID=""
 _AC_VIS_LAST_LINE=""
 _AC_POLL_STATUS=1
+_AC_MISS=0
 _AC_SPIN_ADVANCE=0
 _AC_FLAG_COUNTRY="" _AC_FLAG_VAL=""
-_AC_STATE="" _AC_ARTIST="" _AC_TITLE="" _AC_RADIO_NAME="" _AC_RADIO_COUNTRY=""
+_AC_STATE="" _AC_ARTIST="" _AC_TITLE="" _AC_RADIO_NAME="" _AC_RADIO_COUNTRY="" _AC_SCREEN=""
 _AC_POS=0 _AC_DUR=0
 
 declare -ga _AC_BRAILLE=() _AC_PEAK=()
@@ -30,10 +31,14 @@ _ac_vis_preload
 
 _ac_vis_start() {
   [[ -n "$_AC_VIS_PID" ]] && kill -0 "$_AC_VIS_PID" 2>/dev/null && return 0
+  pgrep -u "$USER" -f "[c]liamp visstream" >/dev/null 2>&1 && return 0
   if [[ -s "${_AC_VIS_FILE}.pid" ]]; then
     local old_pid=""
     IFS= read -r old_pid < "${_AC_VIS_FILE}.pid" 2>/dev/null
-    [[ -n "$old_pid" ]] && kill "$old_pid" 2>/dev/null
+    if [[ -n "$old_pid" ]]; then
+      pkill -P "$old_pid" 2>/dev/null
+      kill "$old_pid" 2>/dev/null
+    fi
   fi
   (
     exec >/dev/null 2>&1
@@ -47,20 +52,26 @@ _ac_vis_start() {
 
 _ac_vis_stop() {
   if [[ -n "$_AC_VIS_PID" ]]; then
+    pkill -P "$_AC_VIS_PID" 2>/dev/null
     kill "$_AC_VIS_PID" 2>/dev/null
     _AC_VIS_PID=""
   fi
   if [[ -s "${_AC_VIS_FILE}.pid" ]]; then
     local old_pid=""
     IFS= read -r old_pid < "${_AC_VIS_FILE}.pid" 2>/dev/null
-    [[ -n "$old_pid" ]] && kill "$old_pid" 2>/dev/null
+    if [[ -n "$old_pid" ]]; then
+      pkill -P "$old_pid" 2>/dev/null
+      kill "$old_pid" 2>/dev/null
+    fi
   fi
+  pkill -u "$USER" -f "[c]liamp visstream" 2>/dev/null || true
   rm -f "$_AC_VIS_FILE" "${_AC_VIS_FILE}.tmp" "${_AC_VIS_FILE}.pid"
 }
 
 ac_tick() {
   local tick="$1" hz="$2"
   (( hz > 0 && tick % hz == 0 )) && _AC_POLL_STATUS=1
+_AC_MISS=0
   local spin_div=$(( hz >= 6 ? hz / 5 : 1 ))
   (( tick % spin_div == 0 )) && _AC_SPIN_ADVANCE=1
   [[ "$_AC_STATE" == "playing" ]] && return 0
@@ -73,10 +84,8 @@ _ac_vis_render() {
   local cols="${1:-18}"
   _AC_VIS_TOP=""
   _AC_VIS_BOT=""
-  [[ -s "$_AC_VIS_FILE" ]] || [[ -n "$_AC_VIS_LAST_LINE" ]] || return 1
-
   local vline=""
-  IFS= read -r vline < "$_AC_VIS_FILE" 2>/dev/null || true
+  [[ -s "$_AC_VIS_FILE" ]] && IFS= read -r vline < "$_AC_VIS_FILE" 2>/dev/null || true
   if [[ "$vline" == *'"bands":['* ]]; then
     _AC_VIS_LAST_LINE="$vline"
   elif [[ -n "$_AC_VIS_LAST_LINE" ]]; then
@@ -149,18 +158,41 @@ _ac_vis_render() {
   done
 }
 
-ac_init() {
-  local session="_cliamp" 
-  local w h 
-  local sock="cliamp"
-  w="${_AC_W:-$(( $(tput cols) / 2 - 4 ))}"; h="${_AC_H:-14}"
+_ac_socket_alive() {
+  cliamp status --json </dev/null >/dev/null 2>&1
+}
+
+_ac_has_resume() {
+  local rf="${XDG_CONFIG_HOME:-$HOME/.config}/cliamp/resume.json" val=""
+  [[ -s "$rf" ]] || return 1
+  val="$(yq eval '.path // .url // .station // ""' "$rf" 2>/dev/null)"
+  [[ -n "$val" && "$val" != "null" ]]
+}
+
+_ac_ensure_session() {
+  local session="_cliamp" sock="cliamp"
+  local w="${_AC_W:-$(( $(tput cols) / 2 - 4 ))}" h="${_AC_H:-14}"
   if ! tmux -L "$sock" has-session -t "$session" 2>/dev/null; then
     tmux -L "$sock" -f /dev/null new-session -d -s "$session" -x "$w" -y "$h" "cliamp"
     tmux -L "$sock" set -g window-size latest
     tmux -L "$sock" set -g status off
   fi
-  tmux -L "$sock" bind -n "${POP_DETACH_KEY:-F4}" detach-client
-  popped "env -u TMUX tmux -L $sock attach -t $session" "cliamp" "lbox"
+  tmux -L "$sock" set -g extended-keys on
+  tmux -L "$sock" set -s user-keys[0] $'\e[14~'
+  tmux -L "$sock" set -s user-keys[1] $'\e[1;1S'
+  tmux -L "$sock" set -s user-keys[2] $'\e[14;1~'
+  tmux -L "$sock" set -s user-keys[3] $'\e[[D'
+  tmux -L "$sock" bind -n "${POP_DETACH_KEY:-M-d}" detach-client
+  tmux -L "$sock" bind -n F4 detach-client
+  tmux -L "$sock" bind -n User0 detach-client
+  tmux -L "$sock" bind -n User1 detach-client
+  tmux -L "$sock" bind -n User2 detach-client
+  tmux -L "$sock" bind -n User3 detach-client
+}
+
+ac_init() {
+  _ac_ensure_session
+  popped "env -u TMUX tmux -L cliamp attach -t _cliamp" "cliamp" "lbox"
 }
 
 ac_draw() {
@@ -175,25 +207,31 @@ ac_draw() {
     _AC_POLL_STATUS=0
     json="$(cliamp status --json </dev/null 2>/dev/null)"
     if [[ -z "$json" ]]; then
-      _AC_STATE=""
-      _ac_vis_stop
-      declare -F clock_sub >/dev/null && clock_sub "cliamp" "ac_tick" 1
-      boxer -r 2 "$BORDERC" "  ${ico_track}  cliamp idle  —  [F4] launch" "" "$unit_w"
-      return 0
+      (( _AC_MISS++ ))
+      if [[ -z "$_AC_STATE" ]] || (( _AC_MISS >= 3 )); then
+        _AC_STATE=""
+        _ac_vis_stop
+        declare -F clock_sub >/dev/null && clock_sub "cliamp" "ac_tick" 1
+        boxer -r 2 "$BORDERC" "  ${ico_track}  cliamp idle  —  [F4] launch" "" "$unit_w"
+        return 0
+      fi
+    else
+      _AC_MISS=0
+      IFS=$'\x1f' read -r _AC_STATE _AC_ARTIST _AC_TITLE _AC_RADIO_NAME _AC_RADIO_COUNTRY _AC_POS _AC_DUR _AC_SCREEN < <(
+        yq_fields ".player.state // .state" ".track.artist" ".track.title" '.track.provider_meta["radio.name"] // .track.station' '.track.provider_meta["radio.country"]' ".player.position // .position" ".player.duration // .track.length // .track.duration_secs // .duration_secs // .duration // .track.duration" ".screen.label // .screen.id" <<< "$json"
+      )
+      _AC_POS="${_AC_POS%%.*}"; _AC_POS="${_AC_POS:-0}"
+      _AC_DUR="${_AC_DUR%%.*}"; _AC_DUR="${_AC_DUR:-0}"
     fi
-    IFS=$'\x1f' read -r _AC_STATE _AC_ARTIST _AC_TITLE _AC_RADIO_NAME _AC_RADIO_COUNTRY _AC_POS _AC_DUR < <(
-      yq_fields ".player.state // .state" ".track.artist" ".track.title" '.track.provider_meta["radio.name"] // .track.station' '.track.provider_meta["radio.country"]' ".player.position // .position" ".player.duration // .track.length // .track.duration_secs // .duration_secs // .duration // .track.duration" <<< "$json"
-    )
-    _AC_POS="${_AC_POS%%.*}"; _AC_POS="${_AC_POS:-0}"
-    _AC_DUR="${_AC_DUR%%.*}"; _AC_DUR="${_AC_DUR:-0}"
   fi
   state="$_AC_STATE" artist="$_AC_ARTIST" title="$_AC_TITLE"
   radio_name="$_AC_RADIO_NAME" radio_country="$_AC_RADIO_COUNTRY"
   pos="$_AC_POS" dur="$_AC_DUR"
-  if [[ -z "$state" ]]; then
+  if [[ -z "$state" || ( "$state" == "stopped" && -z "$title" && -z "$artist" && -z "$radio_name" ) ]]; then
     _ac_vis_stop
     declare -F clock_sub >/dev/null && clock_sub "cliamp" "ac_tick" 1
-    boxer -r 2 "$BORDERC" "  ${ico_track}  cliamp idle  —  [c] launch" "" "$unit_w"
+    local idle_lbl="cliamp idle${_AC_SCREEN:+ ($_AC_SCREEN)}"
+    boxer -r 2 "$BORDERC" "  ${ico_track}  ${idle_lbl}  —  [F4] launch" "" "$unit_w"
     return 0
   else
     if [[ "$state" == "playing" ]]; then
@@ -230,6 +268,10 @@ ac_draw() {
     local hdr_w=$(( unit_w > ${#footer} ? unit_w : ${#footer} ))
 
     local plain
+    if [[ -n "$radio_name" ]]; then
+      title="${title:-$radio_name}"
+      artist="${artist:-${radio_country:-Live Radio}}"
+    fi
     title="${title:-Untitled}"
     local max_t=$(( hdr_w - 7 ))
     (( ${#title} > max_t && max_t > 3 )) && title="${title:0:$(( max_t - 1 ))}…"
@@ -301,10 +343,28 @@ ac_draw() {
 
 ac_key() {
   case "$1" in
-    p) cliamp toggle >/dev/null 2>&1; _AC_POLL_STATUS=1 ;;
-    n) cliamp next   >/dev/null 2>&1; _AC_POLL_STATUS=1 ;;
-    b) cliamp prev   >/dev/null 2>&1; _AC_POLL_STATUS=1 ;;
-    F4) ac_init; _AC_POLL_STATUS=1; return 0 ;;
+    p) cliamp toggle >/dev/null 2>&1; _AC_POLL_STATUS=1
+_AC_MISS=0 ;;
+    n) cliamp next   >/dev/null 2>&1; _AC_POLL_STATUS=1
+_AC_MISS=0 ;;
+    b) cliamp prev   >/dev/null 2>&1; _AC_POLL_STATUS=1
+_AC_MISS=0 ;;
+    F4)
+      if ! _ac_socket_alive && _ac_has_resume; then
+        _ac_ensure_session
+        local _i
+        for _i in 1 2 3 4 5 6 7 8 9 10; do
+          _ac_socket_alive && break
+          sleep 0.1
+        done
+      else
+        ac_init
+      fi
+      _AC_POLL_STATUS=1
+      _AC_MISS=0
+      return 0
+      ;;
+    c) ac_init; _AC_POLL_STATUS=1; _AC_MISS=0; return 0 ;;
     *) return 1 ;;
   esac
 }
