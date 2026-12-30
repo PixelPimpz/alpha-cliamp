@@ -2,7 +2,7 @@ name: "alpha-cliamp"
 title: "Alpha cliamp"
 icon: "music"
 enabled: "ON"
-unit: "mid"
+unit: "mid-left"
 only_main: 1
 start: "init.sh"
 draw: "ac_draw"
